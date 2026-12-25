@@ -5,7 +5,8 @@ Claude Code は [CLAUDE.md](CLAUDE.md) からこのファイルを読む。
 
 ## リポジトリの中身
 
-- `server/translator.py`: サーバー。Python の標準ライブラリだけ (依存を足さない)。API は
+- `server/translator.py` と `server/ptranslate/`: サーバー。入口と本体。Python の標準ライブラリだけ (依存を足さない)。
+  設定は `config.名前` で読み、値を取り込まない (試験で差し替えるため)。経路は `web.py` の表に足す。API は
   [docs/SPEC.md](docs/SPEC.md) の「5. サーバーの API」が正。変えるときは SPEC も同じ PR で直す
 - `server/static/index.html`: Web の画面 (HTML 1 枚、ビルドなし)。区切りと自動で翻訳の規則は SPEC の 4 章
 - `tools/mock_plamo.py`: 翻訳エンジンのモック。試験はこれを相手にする。本物の翻訳エンジンには試験でつながない
@@ -13,7 +14,7 @@ Claude Code は [CLAUDE.md](CLAUDE.md) からこのファイルを読む。
   (翻訳のプロンプト、ワーカー、サンドボックス、推論エンジンの取得)、`worker/` は Linux サーバー向けの
   単体のワーカー CLI `ptranslate-worker`。Rust の試験は `--workspace` で回す
 - `docs/SPEC.md`: デスクトップのクライアントの仕様
-- `docs/VOLUNTEER_TRANSLATION.md`: 翻訳ワーカーのプールとボランティア枠の仕様 (未実装)。実装する前に 3 章の脅威と対策を読む
+- `docs/VOLUNTEER_TRANSLATION.md`: 翻訳ワーカーのプールとボランティア枠の仕様。関係する部分を変える前に 3 章の脅威と対策を読む
 - 本番のデプロイの設定 (nginx、oauth2-proxy、Authentik、VM) は別の非公開のリポジトリにある。ここには置かない
 - `deploy/compose/`: 自分で立てる人向けの構成 (Tailscale + Pocket ID、[docs/SELF_HOSTING_COMPOSE.md](docs/SELF_HOSTING_COMPOSE.md))。
   本番の設定ではない。サーバーのイメージのタグは、そのタグの版が出てから上げる

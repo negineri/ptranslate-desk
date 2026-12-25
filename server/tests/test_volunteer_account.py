@@ -1,5 +1,6 @@
 """マイページ、貢献量と退会をローカルの仲介で試す。"""
 
+import time
 import http.client
 import json
 import unittest
@@ -7,7 +8,12 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 import test_workers as worker_tests
-from test_translator import tr
+import support  # noqa: F401  検索先を整える
+from ptranslate import config
+from ptranslate.checks import WorkerHealth
+from ptranslate.common import HttpError
+from ptranslate.pool import Job
+from ptranslate.registry import WorkerRegistry
 
 
 class VolunteerAccountTest(unittest.TestCase):
@@ -17,7 +23,7 @@ class VolunteerAccountTest(unittest.TestCase):
         self.addCleanup(self.fixture.tearDown)
         self.registry = self.fixture.hub.registry
         settings = patch.multiple(
-            tr,
+            config,
             POOL_KIND="volunteer",
             PUBLIC_SERVER_URL="https://translate.example.com",
             ACCOUNT_DELETE_KEY="test-only-delete-key-000000000000",
@@ -47,7 +53,7 @@ class VolunteerAccountTest(unittest.TestCase):
         return mock, {**self.registry.info(data["worker_id"]), "network": "192.0.2.0/24"}
 
     def delivery(self, worker, user="reader", tier="registered", network=""):
-        job = tr.Job(user, "interactive", 0, tier, network)
+        job = Job(user, "interactive", 0, tier, network)
         self.registry.record_contribution(worker, job, "input", "日本語")
 
     def test_account_and_ranking_are_authenticated_and_opt_in(self):
@@ -77,7 +83,7 @@ class VolunteerAccountTest(unittest.TestCase):
         self.assertEqual(json.loads(self.request(ranking, **bob)[1])["entries"], [])
         body = {"mode": "nickname", "nickname": "<example>"}
         self.assertEqual(self.request("/api/account", "POST", body, **alice)[0], 403)
-        origin = {"Origin": tr.PUBLIC_SERVER_URL}
+        origin = {"Origin": config.PUBLIC_SERVER_URL}
         self.assertEqual(self.request("/api/account", "POST", body, **alice, **origin)[0], 200)
         expected = [{"name": "<example>", "tokens": 4, "days": 1}]
         for path in (ranking, "/api/account/ranking"):
@@ -107,7 +113,7 @@ class VolunteerAccountTest(unittest.TestCase):
         _, second = self.register()
         self.delivery(first)
         self.delivery(second, user="other-reader")
-        health = tr.WorkerHealth(self.registry)
+        health = WorkerHealth(self.registry)
         health.record(first, passed=False)
         self.assertEqual(self.registry.account("alice")["total"]["jobs"], 1)
         health.record(first, passed=False)
@@ -122,16 +128,16 @@ class VolunteerAccountTest(unittest.TestCase):
         _, first = self.register()
         _, second = self.register()
         with patch.object(
-            tr.time, "time", return_value=datetime(2024, 3, 28, tzinfo=timezone.utc).timestamp()
+            time, "time", return_value=datetime(2024, 3, 28, tzinfo=timezone.utc).timestamp()
         ):
             self.delivery(first)
         with patch.object(
-            tr.time, "time", return_value=datetime(2024, 3, 29, tzinfo=timezone.utc).timestamp()
+            time, "time", return_value=datetime(2024, 3, 29, tzinfo=timezone.utc).timestamp()
         ):
             self.delivery(first)
             self.delivery(second, user="second-reader")
         with patch.object(
-            tr.time, "time", return_value=datetime(2024, 3, 30, tzinfo=timezone.utc).timestamp()
+            time, "time", return_value=datetime(2024, 3, 30, tzinfo=timezone.utc).timestamp()
         ):
             self.delivery(first)
             self.registry.quality_failure(first)
@@ -142,9 +148,9 @@ class VolunteerAccountTest(unittest.TestCase):
                 self.registry.db.execute("SELECT sum(bad_jobs) FROM contribution").fetchone()[0], 2
             )
         with patch.object(
-            tr.time, "time", return_value=datetime(2025, 6, 1, tzinfo=timezone.utc).timestamp()
+            time, "time", return_value=datetime(2025, 6, 1, tzinfo=timezone.utc).timestamp()
         ):
-            registry = tr.WorkerRegistry(self.fixture.state)
+            registry = WorkerRegistry(self.fixture.state)
             try:
                 self.assertEqual(registry.account("alice")["total"], summary)
                 self.assertEqual(
@@ -169,7 +175,7 @@ class VolunteerAccountTest(unittest.TestCase):
         endpoint = "/api/account/delete"
         body = {"sub": "alice"}
         self.assertEqual(self.request(endpoint, "POST", body)[0], 401)
-        headers = {"Authorization": "Bearer " + tr.ACCOUNT_DELETE_KEY}
+        headers = {"Authorization": "Bearer " + config.ACCOUNT_DELETE_KEY}
         for _ in range(2):
             self.assertEqual(self.request(endpoint, "POST", body, **headers)[0], 200)
         self.assertEqual(mock.result(aid, 0, text="late", done=True, finish="stop")[0], 401)
@@ -184,7 +190,7 @@ class VolunteerAccountTest(unittest.TestCase):
         self.delivery(worker)
         self.registry.revoke_owner("revoked")
         self.assertEqual(self.request(endpoint, "POST", {"sub": "revoked"}, **headers)[0], 200)
-        with self.assertRaises(tr.HttpError) as refusal:
+        with self.assertRaises(HttpError) as refusal:
             self.registry.register("revoked", 1)
         self.assertEqual(refusal.exception.status, 403)
         self.assertEqual(

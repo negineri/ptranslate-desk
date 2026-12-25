@@ -27,8 +27,10 @@ import urllib.parse
 import urllib.request
 from unittest.mock import patch
 
-from bench_worker_delivery import BenchmarkBroker, BenchmarkHandler, p95, serving, tls_contexts, tr
+from bench_worker_delivery import BenchmarkBroker, BenchmarkHandler, p95, serving, tls_contexts
 from mock_worker import MockWorker
+from ptranslate.config import CONSENT_VERSION
+from ptranslate.upstream import upstream_stream
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST = "worker_agent::real_model_probe::restricted_worker"
@@ -330,7 +332,7 @@ def translate(server, *, text=TEXT, cancel=False, stop_parent=None):
                 {
                     "text": text * (40 if cancel or stop_parent else 1),
                     "target_lang": "ja",
-                    "consent": tr.CONSENT_VERSION,
+                    "consent": CONSENT_VERSION,
                 }
             ),
             {
@@ -378,7 +380,7 @@ def translate(server, *, text=TEXT, cancel=False, stop_parent=None):
 
 def measure_empty_slots(server, hub, info, idle, binary, certificate, config, samples):
     results = {"direct": [], "direct_uncached": [], "volunteer": []}
-    uncached = partial(tr.upstream_stream, cache_prompt=False)
+    uncached = partial(upstream_stream, cache_prompt=False)
 
     def ready():
         with hub.condition:
@@ -388,7 +390,7 @@ def measure_empty_slots(server, hub, info, idle, binary, certificate, config, sa
         serving(Broker(server.server_tls, server.client_tls)) as direct,
         patch.object(hub.checks, "after_delivery", return_value=False),
     ):
-        with patch.object(tr, "POOL_KIND", "direct"):
+        with patch("ptranslate.config.POOL_KIND", "direct"):
             direct_pool = direct.get_pool()
 
         def direct_ready():
@@ -402,8 +404,8 @@ def measure_empty_slots(server, hub, info, idle, binary, certificate, config, sa
                 wait(direct_ready, "直結枠が空いていません")
                 # 並行したワーカー要求がない間だけ、試験プロセスのプール種別を切り替える。
                 with (
-                    patch.object(tr, "POOL_KIND", "direct"),
-                    patch.object(tr, "upstream_stream", uncached)
+                    patch("ptranslate.config.POOL_KIND", "direct"),
+                    patch("ptranslate.upstream.upstream_stream", uncached)
                     if mode == "direct_uncached"
                     else nullcontext(),
                 ):
@@ -496,7 +498,10 @@ def probe(binary, directory, device, installation, samples=0):
         }
         if linux:
             settings.update(PROBATION_JOBS=1, CANARY_RATE="0.05", AUDIT_RATE="1")
-        with patch.multiple(tr, **settings), serving(Broker(server_tls, client_tls)) as server:
+        with (
+            patch.multiple("ptranslate.config", **settings),
+            serving(Broker(server_tls, client_tls)) as server,
+        ):
             server.get_pool()
             hub = server.get_workers()
             hub.poll_seconds = 20

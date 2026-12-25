@@ -10,7 +10,7 @@ from statistics import median
 import time
 from urllib.request import Request, urlopen
 
-from bench import translator
+from bench import STOP, build_prompt, config, max_tokens
 
 LABELS = (
     "Site Rules",
@@ -46,17 +46,17 @@ def unpack(text, count):
 
 
 def translate(url, text, context=""):
-    prompt = translator.build_prompt(
+    prompt = build_prompt(
         dict(
             text=text, source="en", target="ja", form=None, context=context, glossary=[], history=[]
         )
     )
     body = dict(
-        model=translator.MODEL,
+        model=config.MODEL,
         prompt=prompt,
-        max_tokens=translator.max_tokens(text),
+        max_tokens=max_tokens(text),
         temperature=0,
-        stop=translator.STOP,
+        stop=STOP,
         add_special_tokens=True,
         stream=False,
     )

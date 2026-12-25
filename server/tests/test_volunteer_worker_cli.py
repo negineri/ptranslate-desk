@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import test_translator  # noqa: F401  tools を読み込めるようにする
+import support  # noqa: F401  検索先を整える
 
 if sys.platform == "linux":
     import volunteer_worker as cli

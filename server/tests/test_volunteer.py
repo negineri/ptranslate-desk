@@ -9,7 +9,12 @@ import unittest
 from unittest.mock import patch
 
 import test_worker_checks as checks_tests
-from test_translator import tr
+import support  # noqa: F401  検索先を整える
+from ptranslate import config
+from ptranslate.common import log
+from ptranslate.pool import Job
+from ptranslate.prompt import estimate_tokens
+from ptranslate.quality import matches_target_script
 from test_workers import MODEL
 
 
@@ -22,7 +27,7 @@ class VolunteerTest(unittest.TestCase):
         self.checks = self.fixture.checks
         self.helper.hub.poll_seconds = 2
         self.settings = patch.multiple(
-            tr,
+            config,
             POOL_KIND="volunteer",
             CANARY_FILE=str(self.fixture.canaries),
             AUDIT_UPSTREAMS=json.dumps([{"url": self.checks.pool.urls[0], "slots": 1}]),
@@ -79,7 +84,7 @@ class VolunteerTest(unittest.TestCase):
         ]
         self.helper.wait(lambda: len(self.helper.hub.ready) == 4)
         self.assertEqual(mock.poll(MODEL, slot=1)[0], 409)
-        self.assertEqual(mock.poll(MODEL, slot=tr.WORKER_MAX_SLOTS)[0], 400)
+        self.assertEqual(mock.poll(MODEL, slot=config.WORKER_MAX_SLOTS)[0], 400)
         group = "x" * 22
         _, response = self.request(
             {"group": group, "count": 4, "consent": 1}, path="/api/page-slots"
@@ -189,7 +194,7 @@ class VolunteerTest(unittest.TestCase):
         self.fixture.answer(mock)
         self.helper.wait(lambda: self.fixture.stats["requests"] == 2)
         self.helper.wait(lambda: not self.pool.held)
-        with self.assertLogs(tr.log, "INFO") as logs:
+        with self.assertLogs(log, "INFO") as logs:
             self.pool.report()
         self.assertEqual(len(logs.output), 1)
         self.assertIn("count=1", logs.output[0])
@@ -205,8 +210,8 @@ class VolunteerTest(unittest.TestCase):
             {
                 "jobs": 1,
                 "days": 1,
-                "input_tokens": tr.estimate_tokens(assignment["input"]["text"]),
-                "output_tokens": tr.estimate_tokens(text),
+                "input_tokens": estimate_tokens(assignment["input"]["text"]),
+                "output_tokens": estimate_tokens(text),
             },
         )
 
@@ -238,7 +243,7 @@ class VolunteerTest(unittest.TestCase):
         translated = (
             "対応: React、Vue、Angular、Svelte、SolidJS、Preact、Ember、Backbone、Alpine、Qwik。"
         )
-        self.assertFalse(tr.matches_target_script(translated, "ja"))
+        self.assertFalse(matches_target_script(translated, "ja"))
         started, release = threading.Event(), threading.Event()
 
         def reference_stream(prompt, limit, events, cancel, url):
@@ -251,7 +256,7 @@ class VolunteerTest(unittest.TestCase):
         waiting = self.poll(mock, worker)
         with (
             patch.object(self.checks, "sampled", return_value=False),
-            patch.object(tr, "upstream_stream", side_effect=reference_stream),
+            patch("ptranslate.upstream.upstream_stream", side_effect=reference_stream),
         ):
             try:
                 _, response = self.request(self.body(text=source, target_lang="ja"))
@@ -311,7 +316,7 @@ class VolunteerTest(unittest.TestCase):
 
     def test_spread_uses_network_and_owner_as_one_group(self):
         now = time.monotonic()
-        job = tr.Job("reader", "page_visible", now, group="g" * 22)
+        job = Job("reader", "page_visible", now, group="g" * 22)
         a = ("a", {"owner": "owner-a"}, "192.0.2.0/24")
         alias = ("alias", {"owner": "owner-b"}, "192.0.2.0/24")
         other = ("other", {"owner": "owner-c"}, "198.51.100.0/24")
@@ -322,7 +327,7 @@ class VolunteerTest(unittest.TestCase):
 
     def test_five_owner_cap_allows_an_available_worker_with_two_of_seven_jobs(self):
         now = 600
-        job = tr.Job("reader", "interactive", now)
+        job = Job("reader", "interactive", now)
         online = [(f"owner-{n}", "") for n in range(5)]
         self.pool.assignment_minutes[10] = Counter(dict(zip(online, (2, 2, 1, 1, 1))))
         candidate = ("worker", {"owner": "owner-0"}, "")
@@ -331,7 +336,7 @@ class VolunteerTest(unittest.TestCase):
 
     def test_minute_counts_do_not_stop_at_one_hundred_thousand_assignments(self):
         now = 600
-        job = tr.Job("reader", "interactive", now, group="g" * 22)
+        job = Job("reader", "interactive", now, group="g" * 22)
         online = [("owner-a", "192.0.2.0/24")]
         self.pool.assignment_minutes[0] = Counter({online[0]: 100000})
         self.pool.assignment_minutes[10] = Counter({online[0]: 100000})

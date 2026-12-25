@@ -8,13 +8,21 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from test_translator import tr, mock_plamo
+import support  # noqa: F401  検索先を整える
+import mock_plamo
+from ptranslate import config
+from ptranslate.common import HttpError, log
+from ptranslate.pool import DirectPool, active, active_lock, page_active, parse_upstreams
+from ptranslate.prompt import build_prompt, parse_request
+from ptranslate.upstream import UpstreamCancellation, run_upstream_for_user, upstream_stream
+from ptranslate.server import TranslationHTTPServer
+from ptranslate.web import Handler
 
 
 class PoolTest(unittest.TestCase):
     def test_configuration(self):
         self.assertEqual(
-            tr.parse_upstreams("", "http://localhost/v1/completions"),
+            parse_upstreams("", "http://localhost/v1/completions"),
             [("http://localhost/v1/completions", 4)],
         )
         for value in [
@@ -25,24 +33,24 @@ class PoolTest(unittest.TestCase):
             [{"url": "http://localhost", "slots": 0}],
         ]:
             with self.subTest(value=value), self.assertRaises(ValueError):
-                tr.parse_upstreams(json.dumps(value), "")
+                parse_upstreams(json.dumps(value), "")
 
     def test_default_four_slots_and_explicit_override(self):
-        pool = tr.DirectPool(tr.parse_upstreams("", "http://localhost"))
+        pool = DirectPool(parse_upstreams("", "http://localhost"))
         jobs = [pool.submit(str(i), "interactive") for i in range(4)]
         for job in jobs:
             self.assertEqual(pool.acquire(job, threading.Event()), 0)
         self.assertEqual(pool.free, [0])
         for slots in ("0", "1001", "x", "1.5"):
             with self.subTest(slots=slots), self.assertRaises(ValueError):
-                tr.parse_upstreams("", "http://localhost", slots)
+                parse_upstreams("", "http://localhost", slots)
         self.assertEqual(
-            tr.parse_upstreams('[{"url":"http://localhost","slots":2}]', "", "invalid"),
+            parse_upstreams('[{"url":"http://localhost","slots":2}]', "", "invalid"),
             [("http://localhost", 2)],
         )
 
     def test_priority_fairness_and_aging(self):
-        pool = tr.DirectPool([("http://localhost", 1)])
+        pool = DirectPool([("http://localhost", 1)])
         rest = pool.submit("alice", "page_rest")
         first = pool.submit("alice", "interactive")
         second = pool.submit("alice", "interactive")
@@ -59,7 +67,7 @@ class PoolTest(unittest.TestCase):
         self.assertIn(second, pool.waiting)
 
     def test_capacity_cancel_timeout_and_page_limit(self):
-        pool = tr.DirectPool([("http://a", 1), ("http://b", 2)], max_queue=1)
+        pool = DirectPool([("http://a", 1), ("http://b", 2)], max_queue=1)
         job = pool.submit("alice", "page_rest")
         self.assertIsNone(pool.submit("bob", "interactive"))
         index = pool.acquire(job, threading.Event())
@@ -80,7 +88,7 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(sum(pool.free), 3)
 
     def test_page_parallelism_uses_idle_slots_and_rotates_waiting_users(self):
-        pool = tr.DirectPool([("http://localhost", 100)], page_slots_per_user=100)
+        pool = DirectPool([("http://localhost", 100)], page_slots_per_user=100)
         cancel = threading.Event()
         jobs = [pool.submit("alice", "page_visible") for _ in range(101)]
         for job in jobs[:100]:
@@ -100,7 +108,7 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(pool.free, [100])
 
     def test_three_users_take_turns(self):
-        pool = tr.DirectPool([("http://localhost", 1)])
+        pool = DirectPool([("http://localhost", 1)])
         for user in ("alice", "alice", "bob", "bob", "carol"):
             pool.submit(user, "interactive")
         order = []
@@ -121,10 +129,10 @@ class PoolTest(unittest.TestCase):
         conn.getresponse.return_value = response
         events = queue.Queue()
         with (
-            patch.object(tr.http.client, "HTTPConnection", return_value=conn),
-            patch.object(tr, "UPSTREAM_URL", "http://localhost/v1/completions"),
+            patch.object(http.client, "HTTPConnection", return_value=conn),
+            patch.object(config, "UPSTREAM_URL", "http://localhost/v1/completions"),
         ):
-            tr.upstream_stream("test", 256, events, tr.UpstreamCancellation(), tr.UPSTREAM_URL)
+            upstream_stream("test", 256, events, UpstreamCancellation(), config.UPSTREAM_URL)
         self.assertEqual([kind for kind, _ in events.queue], ["text", "error"])
 
     def test_upstream_error_body_is_not_logged(self):
@@ -134,21 +142,21 @@ class PoolTest(unittest.TestCase):
         conn = MagicMock()
         conn.getresponse.return_value = response
         with (
-            patch.object(tr.http.client, "HTTPConnection", return_value=conn),
-            self.assertLogs(tr.log, level="WARNING") as logs,
+            patch.object(http.client, "HTTPConnection", return_value=conn),
+            self.assertLogs(log, level="WARNING") as logs,
         ):
-            tr.upstream_stream(
+            upstream_stream(
                 "private-source",
                 256,
                 queue.Queue(),
-                tr.UpstreamCancellation(),
+                UpstreamCancellation(),
                 "http://localhost/v1/completions",
             )
         self.assertEqual(logs.output, ["WARNING:translator:upstream returned 500"])
         response.read.assert_not_called()
 
     def test_page_counter_is_held_until_upstream_finishes(self):
-        pool = tr.DirectPool([("http://localhost", 1)])
+        pool = DirectPool([("http://localhost", 1)])
         user = "page-finish-test"
         job = pool.submit(user, "page_rest")
         entered, finish = threading.Event(), threading.Event()
@@ -157,22 +165,22 @@ class PoolTest(unittest.TestCase):
             entered.set()
             finish.wait(3)
 
-        with tr.active_lock:
-            tr.active[user] = tr.page_active[user] = 1
-        with patch.object(tr, "upstream_stream", side_effect=upstream):
+        with active_lock:
+            active[user] = page_active[user] = 1
+        with patch("ptranslate.upstream.upstream_stream", side_effect=upstream):
             worker = threading.Thread(
-                target=tr.run_upstream_for_user,
-                args=(user, "test", 256, queue.Queue(), tr.UpstreamCancellation(), pool, job),
+                target=run_upstream_for_user,
+                args=(user, "test", 256, queue.Queue(), UpstreamCancellation(), pool, job),
             )
             worker.start()
             try:
                 self.assertTrue(entered.wait(2))
-                self.assertEqual(tr.page_active[user], 1)
+                self.assertEqual(page_active[user], 1)
             finally:
                 finish.set()
                 worker.join(3)
-        self.assertNotIn(user, tr.page_active)
-        self.assertNotIn(user, tr.active)
+        self.assertNotIn(user, page_active)
+        self.assertNotIn(user, active)
         self.assertEqual(pool.free, [1])
 
     def test_two_mock_engines(self):
@@ -180,24 +188,24 @@ class PoolTest(unittest.TestCase):
         try:
             for server, _ in servers:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
-            pool = tr.DirectPool(
+            pool = DirectPool(
                 [
                     (f"http://127.0.0.1:{server.server_port}/v1/completions", 1)
                     for server, _ in servers
                 ]
             )
-            with patch.object(tr, "API_KEY", "test"):
+            with patch.object(config, "API_KEY", "test"):
                 for user in ("alice", "bob"):
                     job = pool.submit(user, "interactive")
-                    with tr.active_lock:
-                        tr.active[user] = tr.active.get(user, 0) + 1
+                    with active_lock:
+                        active[user] = active.get(user, 0) + 1
                     events = queue.Queue()
-                    tr.run_upstream_for_user(
+                    run_upstream_for_user(
                         user,
-                        tr.build_prompt(tr.parse_request({"text": "test", "target_lang": "ja"})),
+                        build_prompt(parse_request({"text": "test", "target_lang": "ja"})),
                         256,
                         events,
-                        tr.UpstreamCancellation(),
+                        UpstreamCancellation(),
                         pool,
                         job,
                     )
@@ -211,10 +219,10 @@ class PoolTest(unittest.TestCase):
 
 class PoolApiTest(unittest.TestCase):
     def test_busy_timeout_and_validation(self):
-        pool = tr.DirectPool([("http://127.0.0.1:1/v1/completions", 1)], timeout=0.2, max_queue=1)
+        pool = DirectPool([("http://127.0.0.1:1/v1/completions", 1)], timeout=0.2, max_queue=1)
         held = pool.submit("holder", "interactive")
         index = pool.acquire(held, threading.Event())
-        app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         app.daemon_threads = True
         app.pool = pool
         threading.Thread(target=app.serve_forever, daemon=True).start()
@@ -256,10 +264,10 @@ class PoolApiTest(unittest.TestCase):
             app.server_close()
 
     def test_waiting_page_reserves_interactive_capacity(self):
-        pool = tr.DirectPool([("http://127.0.0.1:1/v1/completions", 1)], timeout=0.4)
+        pool = DirectPool([("http://127.0.0.1:1/v1/completions", 1)], timeout=0.4)
         held = pool.submit("holder", "interactive")
         index = pool.acquire(held, threading.Event())
-        app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         app.daemon_threads = True
         app.pool = pool
         threading.Thread(target=app.serve_forever, daemon=True).start()
@@ -278,7 +286,7 @@ class PoolApiTest(unittest.TestCase):
             return conn.getresponse()
 
         try:
-            with patch.object(tr, "MAX_ACTIVE_PER_USER", 2):
+            with patch.object(config, "MAX_ACTIVE_PER_USER", 2):
                 page = request("page_rest")
                 self.assertEqual(page.status, 200)
                 rejected = request("page_rest")
@@ -289,15 +297,13 @@ class PoolApiTest(unittest.TestCase):
                 self.assertIn("queue_timeout", page.read().decode())
                 self.assertIn("queue_timeout", interactive.read().decode())
                 deadline = time.monotonic() + 2
-                while user in tr.active and time.monotonic() < deadline:
+                while user in active and time.monotonic() < deadline:
                     time.sleep(0.01)
-                self.assertNotIn(user, tr.active)
-                self.assertNotIn(user, tr.page_active)
-                with patch.object(
-                    tr.threading.Thread, "start", side_effect=RuntimeError("開始失敗")
-                ):
+                self.assertNotIn(user, active)
+                self.assertNotIn(user, page_active)
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("開始失敗")):
                     # HTTPサーバーのスレッド開始には影響させず、受け付けだけを直接検証する。
-                    handler = object.__new__(tr.Handler)
+                    handler = object.__new__(Handler)
                     handler.server = app
                     handler.read_json_body = lambda: {
                         "text": "test",
@@ -306,15 +312,15 @@ class PoolApiTest(unittest.TestCase):
                     }
                     with self.assertRaises(RuntimeError):
                         handler.translate(user)
-                self.assertNotIn(user, tr.active)
-                self.assertNotIn(user, tr.page_active)
+                self.assertNotIn(user, active)
+                self.assertNotIn(user, page_active)
                 self.assertFalse(pool.waiting)
                 pool.max_queue = 0
-                with self.assertRaises(tr.HttpError) as error:
+                with self.assertRaises(HttpError) as error:
                     handler.translate(user)
                 self.assertEqual(error.exception.status, 503)
-                self.assertNotIn(user, tr.active)
-                self.assertNotIn(user, tr.page_active)
+                self.assertNotIn(user, active)
+                self.assertNotIn(user, page_active)
         finally:
             pool.release(held, index)
             for conn in connections:

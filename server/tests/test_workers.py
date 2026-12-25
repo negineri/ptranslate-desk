@@ -11,7 +11,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from test_translator import tr
+import support  # noqa: F401  検索先を整える
+from ptranslate import config
+from ptranslate.common import HttpError, log
+from ptranslate.hub import WorkerHub
+from ptranslate.pool import DirectPool
+from ptranslate.prompt import parse_request
+from ptranslate.registry import WorkerRegistry
+from ptranslate.server import TranslationHTTPServer
+from ptranslate.web import Handler
 from mock_worker import MockWorker
 
 MODEL = "a" * 64
@@ -22,7 +30,7 @@ class WorkerApiTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.state = Path(self.directory.name) / "workers.sqlite"
         self.settings = patch.multiple(
-            tr,
+            config,
             STATE_FILE=str(self.state),
             WORKER_MODEL_SHA256=MODEL,
             MIN_AGENT_VERSION="0.5.0",
@@ -31,7 +39,7 @@ class WorkerApiTest(unittest.TestCase):
             CLIENT_IP_HEADER="X-Test-IP",
         )
         self.settings.start()
-        self.app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        self.app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         self.app.daemon_threads = True
         self.hub = self.app.get_workers()
         self.hub.poll_seconds = 0.5
@@ -111,7 +119,7 @@ class WorkerApiTest(unittest.TestCase):
         cancel = threading.Event() if cancel is None else cancel
         self.run_thread(
             lambda: self.hub.execute_probe(
-                tr.parse_request({"text": "synthetic probe", "target_lang": "ja"}),
+                parse_request({"text": "synthetic probe", "target_lang": "ja"}),
                 events,
                 cancel,
                 timeout=0.4,
@@ -178,9 +186,9 @@ class WorkerApiTest(unittest.TestCase):
 
         now = int(time.time())
         with patch.multiple(
-            tr, WORKER_TTL=30 * 86400, WORKER_AUTH_EXPIRY_HEADER="X-Test-Authorization-Expiry"
+            config, WORKER_TTL=30 * 86400, WORKER_AUTH_EXPIRY_HEADER="X-Test-Authorization-Expiry"
         ):
-            with patch.object(tr.time, "time", return_value=now):
+            with patch.object(time, "time", return_value=now):
                 self.assertEqual(call("/api/worker/register", {"terms_version": 1})[0], 403)
                 self.assertEqual(call("/api/worker/register", {"terms_version": 1}, now)[0], 403)
                 code, worker = call("/api/worker/register", {"terms_version": 1}, now + 3600)
@@ -189,8 +197,8 @@ class WorkerApiTest(unittest.TestCase):
                     "/api/worker/renew", {"worker_id": worker["worker_id"]}, now + 90 * 86400
                 )
                 self.assertEqual((code, renewal["expires_in"]), (200, 30 * 86400))
-            with patch.object(tr.time, "time", return_value=now + 30 * 86400):
-                with self.assertRaises(tr.HttpError):
+            with patch.object(time, "time", return_value=now + 30 * 86400):
+                with self.assertRaises(HttpError):
                     self.hub.registry.authenticate(worker["secret"])
 
     def test_owner_rename_and_reused_username(self):
@@ -328,7 +336,7 @@ class WorkerApiTest(unittest.TestCase):
         cancel.set()
 
     def test_first_fragment_timeout_and_private_storage(self):
-        with self.assertNoLogs(tr.log):
+        with self.assertNoLogs(log):
             mock, data = self.worker()
             aid, events, cancel = self.assign(mock)
             self.hub.first_seconds = 0.05
@@ -367,7 +375,7 @@ class WorkerApiTest(unittest.TestCase):
         mock, data = self.worker()
         self.hub.registry.set_state(data["worker_id"], "quarantine")
         self.hub.registry.close()
-        self.hub.registry = tr.WorkerRegistry(self.state)
+        self.hub.registry = WorkerRegistry(self.state)
         self.assertEqual(self.hub.registry.authenticate(data["secret"])["state"], "quarantine")
         self.hub.registry.revoke_owner("alice")
         self.assertEqual(mock.register("alice")[0], 403)
@@ -381,12 +389,12 @@ class WorkerApiTest(unittest.TestCase):
 
     def test_credentials_expire_and_direct_pool_remains_separate(self):
         mock, data = self.worker()
-        with patch.object(tr.time, "time", return_value=time.time() + tr.WORKER_TTL + 1):
+        with patch.object(time, "time", return_value=time.time() + config.WORKER_TTL + 1):
             self.assertEqual(mock.poll(MODEL)[0], 401)
-        with patch.object(tr, "UPSTREAM_URL", "http://127.0.0.1:1/v1/completions"):
-            self.assertIsInstance(self.app.get_pool(), tr.DirectPool)
+        with patch.object(config, "UPSTREAM_URL", "http://127.0.0.1:1/v1/completions"):
+            self.assertIsInstance(self.app.get_pool(), DirectPool)
         self.assertEqual(mock.poll(MODEL)[0], 204)
-        with patch.object(tr, "POOL_KIND", "volunteer"):
+        with patch.object(config, "POOL_KIND", "volunteer"):
             del self.app.pool
             with self.assertRaises(ValueError):
                 self.app.get_pool()
@@ -403,11 +411,11 @@ class WorkerStorageTest(unittest.TestCase):
             link = root / "link"
             link.symlink_to(target)
             with self.assertRaises(OSError):
-                tr.WorkerRegistry(link)
+                WorkerRegistry(link)
             root.chmod(0o755)
             try:
                 with self.assertRaises(ValueError):
-                    tr.WorkerRegistry(root / "state")
+                    WorkerRegistry(root / "state")
             finally:
                 root.chmod(0o700)
 
@@ -415,7 +423,7 @@ class WorkerStorageTest(unittest.TestCase):
 class WorkerPollingLoadTest(unittest.TestCase):
     def test_two_hundred_waiters_do_not_query_registry_every_tick(self):
         registry = Mock()
-        hub = tr.WorkerHub(registry, MODEL)
+        hub = WorkerHub(registry, MODEL)
         hub.poll_seconds = 20
         calls = []
         calls_lock = threading.Lock()

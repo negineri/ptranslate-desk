@@ -14,7 +14,9 @@ from unittest.mock import patch
 from mock_worker import MockWorker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
-import translator as tr  # noqa: E402
+from ptranslate import config  # noqa: E402
+from ptranslate.server import TranslationHTTPServer  # noqa: E402
+from ptranslate.web import Handler  # noqa: E402
 
 
 def measure(workers, seconds):
@@ -22,7 +24,7 @@ def measure(workers, seconds):
     with (
         tempfile.TemporaryDirectory() as directory,
         patch.multiple(
-            tr,
+            config,
             STATE_FILE=str(Path(directory) / "workers.sqlite"),
             WORKER_MODEL_SHA256=model,
             MIN_AGENT_VERSION="0.5.0",
@@ -34,7 +36,7 @@ def measure(workers, seconds):
             MAX_OPEN_REQUESTS=workers + 1,
         ),
     ):
-        app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         server = threading.Thread(target=app.serve_forever)
         server.start()
         try:
