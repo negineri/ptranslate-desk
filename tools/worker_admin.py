@@ -10,7 +10,9 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-import translator as tr  # noqa: E402
+from ptranslate.common import HttpError  # noqa: E402
+from ptranslate.identity import USER_ID_RE  # noqa: E402
+from ptranslate.registry import WorkerRegistry  # noqa: E402
 
 
 def main(argv=None):
@@ -34,13 +36,13 @@ def main(argv=None):
     try:
         if not args.state_file or not Path(args.state_file).is_file():
             raise ValueError("既存の状態ファイルを指定してください")
-        if args.command in ("revoke-owner", "release-owner") and not tr.USER_ID_RE.fullmatch(
+        if args.command in ("revoke-owner", "release-owner") and not USER_ID_RE.fullmatch(
             args.owner_id
         ):
             raise ValueError("所有者IDが不正です")
         if args.command == "revoke-worker" and not re.fullmatch(r"[0-9a-f]{32}", args.worker_id):
             raise ValueError("ワーカーIDが不正です")
-        registry = tr.WorkerRegistry(args.state_file)
+        registry = WorkerRegistry(args.state_file)
         if args.command == "list-owners":
             with registry.lock:
                 rows = registry.db.execute(
@@ -76,7 +78,7 @@ def main(argv=None):
             registry.release_owner(args.owner_id)
             print(json.dumps({"updated": True}))
         return 0
-    except (ValueError, OSError, sqlite3.Error, tr.HttpError) as error:
+    except (ValueError, OSError, sqlite3.Error, HttpError) as error:
         # 例外にはパスや資格が含まれ得るので型以外は出さない。
         print(f"操作に失敗しました ({type(error).__name__})", file=sys.stderr)
         return 1

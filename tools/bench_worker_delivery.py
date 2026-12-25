@@ -25,7 +25,11 @@ from mock_plamo import make_server
 from mock_worker import MockWorker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
-import translator as tr  # noqa: E402
+from ptranslate import config  # noqa: E402
+from ptranslate.prompt import build_prompt, max_tokens, parse_request  # noqa: E402
+from ptranslate.upstream import UpstreamCancellation, upstream_stream  # noqa: E402
+from ptranslate.server import TranslationHTTPServer  # noqa: E402
+from ptranslate.web import Handler  # noqa: E402
 
 MODEL = "a" * 64
 INPUT = {"text": "A synthetic translation benchmark sentence.", "target_lang": "en"}
@@ -69,7 +73,7 @@ def tls_contexts(state_dir):
     return server, ssl.create_default_context(cafile=str(certificate))
 
 
-class BenchmarkHandler(tr.Handler):
+class BenchmarkHandler(Handler):
     def client_disconnected(self):
         if not isinstance(self.connection, ssl.SSLSocket):
             return super().client_disconnected()
@@ -89,7 +93,7 @@ class BenchmarkHandler(tr.Handler):
             self.connection.settimeout(timeout)
 
 
-class BenchmarkBroker(tr.TranslationHTTPServer):
+class BenchmarkBroker(TranslationHTTPServer):
     def __init__(self, server_tls, client_tls):
         super().__init__(("127.0.0.1", 0), BenchmarkHandler)
         self.server_tls = server_tls
@@ -235,7 +239,7 @@ def first_fragment(server, index=0):
         conn.request(
             "POST",
             "/api/translate",
-            json.dumps({**INPUT, "consent": tr.CONSENT_VERSION}),
+            json.dumps({**INPUT, "consent": config.CONSENT_VERSION}),
             {
                 "Content-Type": "application/json",
                 "X-Forwarded-User-Id": f"bench-reader-{index}",
@@ -271,14 +275,14 @@ def deliver_assignment(worker, engine, background):
         return
     if status != 200:
         raise RuntimeError(f"割り当てに失敗しました (HTTP {status})")
-    request = tr.parse_request(assignment["input"])
+    request = parse_request(assignment["input"])
     events = queue.Queue()
-    cancel = tr.UpstreamCancellation()
+    cancel = UpstreamCancellation()
     with ThreadPoolExecutor(max_workers=1) as producer:
         future = producer.submit(
-            tr.upstream_stream,
-            tr.build_prompt(request),
-            tr.max_tokens(request["text"]),
+            upstream_stream,
+            build_prompt(request),
+            max_tokens(request["text"]),
             events,
             cancel,
             engine,
@@ -491,7 +495,7 @@ def samples(
         "QUEUE_TIMEOUT": 4,
     }
     with (
-        patch.multiple(tr, POOL_KIND="direct", **settings),
+        patch.multiple(config, POOL_KIND="direct", **settings),
         serving(BenchmarkBroker(server_tls, client_tls)) as direct,
     ):
         direct.get_pool()
@@ -500,7 +504,7 @@ def samples(
         else:
             direct_times = [first_fragment(direct) for _ in range(count)]
     with (
-        patch.multiple(tr, POOL_KIND="volunteer", **settings),
+        patch.multiple(config, POOL_KIND="volunteer", **settings),
         serving(BenchmarkBroker(server_tls, client_tls)) as server,
         delayed_worker_port(server.server_port, worker_rtt_ms) as worker_port,
         ThreadPoolExecutor(max_workers=1) as executor,

@@ -14,7 +14,7 @@ const script = '<script type="module">';
 if (!html.includes(script)) throw new Error("Web 画面のモジュールを見つけられません");
 await mkdir(dist, { recursive: true });
 // 言語一覧はサーバーの定義から生成し、ローカル翻訳でも同じものを使う。
-const server = await readFile(new URL("../server/translator.py", import.meta.url), "utf8");
+const server = await readFile(new URL("../server/ptranslate/prompt.py", import.meta.url), "utf8");
 const languages = [...server.match(/LANGUAGES = \[([\s\S]*?)\n\]/)[1].matchAll(/\("([^"]+)", "([^"]+)"\)/g)]
   .map(([, code, name]) => ({ code, name }));
 if (languages.length < 53) throw new Error("ローカル翻訳の言語一覧を生成できません");

@@ -25,7 +25,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
-import translator  # noqa: E402
+from ptranslate import config  # noqa: E402
+from ptranslate.prompt import STOP, build_prompt, max_tokens  # noqa: E402
 
 DESCRIPTION = "翻訳エンジン (llama-server) の速さを測る。"
 
@@ -136,11 +137,11 @@ def run_one(url: str, api_key: str, text: str, target: str, results: list, index
     }
     body = json.dumps(
         {
-            "model": translator.MODEL,
-            "prompt": translator.build_prompt(req),
-            "max_tokens": translator.max_tokens(text),
+            "model": config.MODEL,
+            "prompt": build_prompt(req),
+            "max_tokens": max_tokens(text),
             "temperature": 0,
-            "stop": translator.STOP,
+            "stop": STOP,
             "add_special_tokens": True,
             "stream": False,
             # 同じ原文を繰り返し流すので、前の回の読み取り結果を使わせない

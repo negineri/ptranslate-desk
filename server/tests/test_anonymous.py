@@ -8,14 +8,21 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_translator import tr, mock_plamo
+import support  # noqa: F401  検索先を整える
+import mock_plamo
+from ptranslate import config
+from ptranslate.common import HttpError, WindowCounter, log
+from ptranslate.identity import USER_ID_RE, anonymous_credential, verify_anonymous
+from ptranslate.pool import DirectPool, active, active_lock, release_active
+from ptranslate.server import TranslationHTTPServer
+from ptranslate.web import Handler
 
 
 class AnonymousTest(unittest.TestCase):
     def setUp(self):
         self.mock, self.stats = mock_plamo.make_server(api_key="test", delay=0)
         self.settings = patch.multiple(
-            tr,
+            config,
             ANON_ENABLED=True,
             TOKEN_KEY=b"test-key-only-not-for-deployment-32",
             ANON_ISSUE_PER_MINUTE=100,
@@ -29,7 +36,7 @@ class AnonymousTest(unittest.TestCase):
             API_KEY="test",
         )
         self.settings.start()
-        self.app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        self.app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         self.app.daemon_threads = True
         self.connections = []
         for server in (self.mock, self.app):
@@ -71,7 +78,7 @@ class AnonymousTest(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertIn(b'data-web-anonymous="enabled"', data)
         for settings in ({"ANON_ENABLED": False}, {"PUBLIC_SERVER_URL": ""}):
-            with patch.multiple(tr, **settings):
+            with patch.multiple(config, **settings):
                 response, data = self.call("GET", "/")
                 self.assertEqual(response.status, 200)
                 self.assertIn(b'data-web-anonymous="disabled"', data)
@@ -85,7 +92,7 @@ class AnonymousTest(unittest.TestCase):
         self.assertEqual(config["tier"], "anonymous")
         self.assertEqual(config["user"], "")
         self.assertEqual(config["concurrency"]["max_in_flight"], 1)
-        with self.assertLogs(tr.log, "INFO") as logs:
+        with self.assertLogs(log, "INFO") as logs:
             response, result = self.call(
                 "POST", "/api/translate", {"text": "private source", "target_lang": "ja"}, headers
             )
@@ -97,10 +104,10 @@ class AnonymousTest(unittest.TestCase):
 
     def test_signature_expiry_disabled_and_worker_credentials(self):
         token = self.issue()
-        with patch.object(tr, "TOKEN_KEY", b"another-key-for-testing-only-32bytes"):
-            bad_key = tr.anonymous_credential()
-        with patch.object(tr.time, "time", return_value=time.time() - tr.ANON_TTL - 1):
-            expired = tr.anonymous_credential()
+        with patch.object(config, "TOKEN_KEY", b"another-key-for-testing-only-32bytes"):
+            bad_key = anonymous_credential()
+        with patch.object(time, "time", return_value=time.time() - config.ANON_TTL - 1):
+            expired = anonymous_credential()
         for credential in (
             token[:-1] + ("0" if token[-1] != "0" else "1"),
             bad_key,
@@ -113,7 +120,7 @@ class AnonymousTest(unittest.TestCase):
                     "GET", "/api/config", headers={"Authorization": f"Bearer {credential}"}
                 )
                 self.assertEqual(response.status, 401)
-        with patch.object(tr, "ANON_ENABLED", False):
+        with patch.object(config, "ANON_ENABLED", False):
             response, _ = self.call("POST", "/api/anonymous", {})
             self.assertEqual(response.status, 404)
             response, _ = self.call(
@@ -121,8 +128,8 @@ class AnonymousTest(unittest.TestCase):
             )
             self.assertEqual(response.status, 401)
         with (
-            patch.object(tr, "USERINFO_URL", "http://unused.example.com"),
-            patch.object(tr, "user_from_userinfo") as userinfo,
+            patch.object(config, "USERINFO_URL", "http://unused.example.com"),
+            patch("ptranslate.identity.user_from_userinfo") as userinfo,
         ):
             response, _ = self.call(
                 "GET", "/api/config", headers={"Authorization": "Bearer pta_invalid"}
@@ -137,7 +144,7 @@ class AnonymousTest(unittest.TestCase):
         self.assertEqual(json.loads(data)["tier"], "registered")
 
     def test_cookie_and_origin(self):
-        origin = {"Origin": tr.PUBLIC_SERVER_URL}
+        origin = {"Origin": config.PUBLIC_SERVER_URL}
         response, data = self.call("POST", "/api/anonymous", {}, origin)
         self.assertNotIn("credential", json.loads(data))
         cookie = response.getheader("Set-Cookie")
@@ -197,7 +204,7 @@ class AnonymousTest(unittest.TestCase):
         )
 
     def test_anonymous_capacity_does_not_block_registered(self):
-        self.app.character_limits_anonymous = tr.WindowCounter(3600, capacity=1)
+        self.app.character_limits_anonymous = WindowCounter(3600, capacity=1)
         self.app.character_limits_anonymous.charge("filled", 1, 100000)
         token = self.issue()
         response, _ = self.call(
@@ -236,9 +243,9 @@ class AnonymousTest(unittest.TestCase):
     def test_internal_error_logs_type_and_safe_path_only(self):
         with (
             patch.object(
-                tr.Handler, "user", side_effect=ValueError("private-source private-token 192.0.2.1")
+                Handler, "user", side_effect=ValueError("private-source private-token 192.0.2.1")
             ),
-            self.assertLogs(tr.log, "ERROR") as logs,
+            self.assertLogs(log, "ERROR") as logs,
         ):
             response, _ = self.call("GET", "/api/config?private-query")
             self.assertEqual(response.status, 500)
@@ -261,7 +268,7 @@ class AnonymousTest(unittest.TestCase):
             self.issue(f"2001:db8:1::{suffix}")
         response, _ = self.call("POST", "/api/anonymous", {}, network="2001:db8:1:abcd::1")
         self.assertEqual(response.status, 429)
-        with patch.object(tr, "ANON_ISSUE_PER_MINUTE", 1):
+        with patch.object(config, "ANON_ISSUE_PER_MINUTE", 1):
             response, _ = self.call("POST", "/api/anonymous", {}, network="198.51.100.1")
             self.assertEqual(response.status, 503)
             self.assertEqual(response.getheader("Retry-After"), "5")
@@ -274,7 +281,7 @@ class AnonymousTest(unittest.TestCase):
 
     def test_character_limit_and_waiting_concurrency(self):
         token = self.issue()
-        user = tr.verify_anonymous(token)
+        user = verify_anonymous(token)
         headers = {"Authorization": f"Bearer {token}"}
         self.app.character_limits_anonymous.charge(user, 100000, 100000)
         response, _ = self.call(
@@ -283,9 +290,9 @@ class AnonymousTest(unittest.TestCase):
         self.assertEqual(response.status, 429)
         self.assertFalse(self.app.get_pool().waiting)
         token = self.issue()
-        user = tr.verify_anonymous(token)
-        with tr.active_lock:
-            tr.active[user] = 1
+        user = verify_anonymous(token)
+        with active_lock:
+            active[user] = 1
         try:
             response, _ = self.call(
                 "POST",
@@ -295,11 +302,11 @@ class AnonymousTest(unittest.TestCase):
             )
             self.assertEqual(response.status, 429)
         finally:
-            tr.release_active(user)
+            release_active(user)
 
     def test_bad_origin_configuration_and_identity_namespace(self):
         token = self.issue()
-        self.assertFalse(tr.USER_ID_RE.fullmatch(tr.verify_anonymous(token)))
+        self.assertFalse(USER_ID_RE.fullmatch(verify_anonymous(token)))
         del self.app.pool  # 起動時と同じく、設定を未検証の状態で確かめる。
         for url in (
             "http://translate.example.com",
@@ -308,13 +315,13 @@ class AnonymousTest(unittest.TestCase):
         ):
             with (
                 self.subTest(url=url),
-                patch.object(tr, "PUBLIC_SERVER_URL", url),
+                patch.object(config, "PUBLIC_SERVER_URL", url),
                 self.assertRaises(ValueError),
             ):
                 self.app.get_pool()
 
     def test_bad_key_fails_before_issuance(self):
-        with patch.object(tr, "TOKEN_KEY", b"short"):
+        with patch.object(config, "TOKEN_KEY", b"short"):
             with self.assertRaises(ValueError):
                 self.app.get_pool()
 
@@ -326,7 +333,7 @@ class TierSchedulingTest(unittest.TestCase):
         return job, pool.acquire(job, threading.Event())
 
     def test_four_to_one_and_user_rotation(self):
-        pool = tr.DirectPool([("http://localhost", 1)])
+        pool = DirectPool([("http://localhost", 1)])
         for user in ("alice", "bob"):
             for _ in range(6):
                 pool.submit(user, "interactive")
@@ -346,8 +353,8 @@ class TierSchedulingTest(unittest.TestCase):
         )
 
     def test_anonymous_share_borrowing_and_network_limit(self):
-        with patch.object(tr, "ANON_SHARE", 0.5):
-            pool = tr.DirectPool([("http://localhost", 10)])
+        with patch.object(config, "ANON_SHARE", 0.5):
+            pool = DirectPool([("http://localhost", 10)])
             running = []
             for n in range(5):
                 pool.submit(f"a{n}", "interactive", "anonymous", "192.0.2.0/24")
@@ -371,21 +378,21 @@ class TierSchedulingTest(unittest.TestCase):
             self.assertFalse(pool.network_running)
 
     def test_window_expiry_and_capacity(self):
-        counter = tr.WindowCounter(3600, capacity=1)
-        with patch.object(tr.time, "monotonic", return_value=100):
+        counter = WindowCounter(3600, capacity=1)
+        with patch.object(time, "monotonic", return_value=100):
             counter.charge("user", 100, 100)
-            with self.assertRaises(tr.HttpError):
+            with self.assertRaises(HttpError):
                 counter.charge("user", 1, 100)
-            with self.assertRaises(tr.HttpError) as error:
+            with self.assertRaises(HttpError) as error:
                 counter.charge("another", 1, 100)
             self.assertEqual(error.exception.status, 503)
-        with patch.object(tr.time, "monotonic", return_value=3701):
+        with patch.object(time, "monotonic", return_value=3701):
             counter.charge("another", 1, 100)
         self.assertNotIn("user", counter.entries)
 
     def test_open_request_limit(self):
-        with patch.object(tr, "MAX_OPEN_REQUESTS", 1):
-            server = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        with patch.object(config, "MAX_OPEN_REQUESTS", 1):
+            server = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         first = socket.create_connection(server.server_address)

@@ -7,27 +7,25 @@ from __future__ import annotations
 
 import base64
 import http.client
-import importlib.util
 import json
+import queue
 import re
 import socket
-import sys
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-
-import mock_plamo  # noqa: E402
-
-spec = importlib.util.spec_from_file_location("translator", ROOT / "server" / "translator.py")
-tr = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = tr
-spec.loader.exec_module(tr)
+from support import ROOT
+import mock_plamo
+from ptranslate import config
+from ptranslate.common import HttpError
+from ptranslate.pool import active, active_lock
+from ptranslate.prompt import build_prompt, max_tokens, parse_request
+from ptranslate.upstream import UpstreamCancellation, upstream_stream
+from ptranslate.server import TranslationHTTPServer
+from ptranslate.web import Handler
 
 
 def req(**kw):
@@ -39,8 +37,8 @@ def req(**kw):
 class PromptTest(unittest.TestCase):
     def test_all_options_match_the_model_card(self):
         # モデルカードの "All options" の例 (history、context、glossary を全部使う)
-        got = tr.build_prompt(
-            tr.parse_request(
+        got = build_prompt(
+            parse_request(
                 {
                     "text": "オーナーでフィルタリングすることもできます。",
                     "source_lang": "ja",
@@ -74,8 +72,8 @@ class PromptTest(unittest.TestCase):
         self.assertEqual(got, want)
 
     def test_form_is_after_the_target_language(self):
-        got = tr.build_prompt(
-            tr.parse_request(req(text="This system is convenient.", target_lang="ja", form="plain"))
+        got = build_prompt(
+            parse_request(req(text="This system is convenient.", target_lang="ja", form="plain"))
         )
         self.assertTrue(
             got.endswith(
@@ -84,20 +82,20 @@ class PromptTest(unittest.TestCase):
         )
 
     def test_max_tokens_follows_the_source_length(self):
-        self.assertEqual(tr.max_tokens("あ" * 10), 256)
-        self.assertEqual(tr.max_tokens("あ" * 1000), 1564)
-        self.assertEqual(tr.max_tokens("あ" * 100000), 8000)
+        self.assertEqual(max_tokens("あ" * 10), 256)
+        self.assertEqual(max_tokens("あ" * 1000), 1564)
+        self.assertEqual(max_tokens("あ" * 100000), 8000)
 
 
 class ValidationTest(unittest.TestCase):
     def assertRejected(self, body, status):
-        with self.assertRaises(tr.HttpError) as cm:
-            tr.parse_request(body)
+        with self.assertRaises(HttpError) as cm:
+            parse_request(body)
         self.assertEqual(cm.exception.status, status, cm.exception.message)
 
     def test_rejects(self):
         self.assertRejected(req(text="  "), 400)
-        self.assertRejected(req(text="あ" * (tr.MAX_CHARS + 1)), 413)
+        self.assertRejected(req(text="あ" * (config.MAX_CHARS + 1)), 413)
         self.assertRejected(req(target_lang="xx"), 400)
         self.assertRejected(req(source_lang="xx"), 400)
         self.assertRejected(req(form="polite"), 400)
@@ -105,18 +103,17 @@ class ValidationTest(unittest.TestCase):
         self.assertRejected(req(text="a <|plamo:tag|> b"), 400)
         self.assertRejected(req(context="<|plamo:msg|>"), 400)
         self.assertRejected(
-            req(glossary=[{"source": "a", "target": "b"}] * (tr.MAX_GLOSSARY + 1)), 400
+            req(glossary=[{"source": "a", "target": "b"}] * (config.MAX_GLOSSARY + 1)), 400
         )
         self.assertRejected(req(glossary=["a => b"]), 400)
         self.assertRejected(req(history=[{"source": "a", "target": "b"}] * 5), 400)
-        self.assertRejected(req(context="あ" * tr.MAX_PROMPT_CHARS), 413)
+        self.assertRejected(req(context="あ" * config.MAX_PROMPT_CHARS), 413)
 
     def test_limits_match_client_chunks_and_engine_context(self):
-        root = Path(__file__).resolve().parents[2]
-        chunk = (root / "server/static/translation.mjs").read_text(encoding="utf-8")
-        desktop = (root / "desktop/src-tauri/core/src/translation.rs").read_text(encoding="utf-8")
-        context = (root / "desktop/src-tauri/core/src/engine.rs").read_text(encoding="utf-8")
-        worker = (root / "tools/volunteer_worker.py").read_text(encoding="utf-8")
+        chunk = (ROOT / "server/static/translation.mjs").read_text(encoding="utf-8")
+        desktop = (ROOT / "desktop/src-tauri/core/src/translation.rs").read_text(encoding="utf-8")
+        context = (ROOT / "desktop/src-tauri/core/src/engine.rs").read_text(encoding="utf-8")
+        worker = (ROOT / "tools/volunteer_worker.py").read_text(encoding="utf-8")
 
         def constant(pattern, source):
             match = re.search(pattern, source, re.M)
@@ -124,17 +121,19 @@ class ValidationTest(unittest.TestCase):
             return int(match.group(1))
 
         # クライアントの区切り、サーバー、デスクトップのローカル翻訳で原文の上限をそろえる。
-        self.assertEqual(constant(r"^const CHUNK_CHARS = (\d+);", chunk), tr.MAX_CHARS)
-        self.assertEqual(constant(r"^pub const MAX_CHARS: usize = (\d+);", desktop), tr.MAX_CHARS)
+        self.assertEqual(constant(r"^const CHUNK_CHARS = (\d+);", chunk), config.MAX_CHARS)
+        self.assertEqual(
+            constant(r"^pub const MAX_CHARS: usize = (\d+);", desktop), config.MAX_CHARS
+        )
         per_slot = constant(r"^pub const CONTEXT_PER_SLOT: usize = (\d+);", context)
         self.assertEqual(constant(r"^CONTEXT_PER_SLOT = (\d+)", worker), per_slot)
         # 1 文字 1 トークンの最悪の場合も、プロンプトと訳の上限が 1 枠に収まる。
         self.assertLessEqual(
-            tr.MAX_PROMPT_CHARS + tr.max_tokens("あ" * tr.MAX_CHARS) + 64, per_slot
+            config.MAX_PROMPT_CHARS + max_tokens("あ" * config.MAX_CHARS) + 64, per_slot
         )
 
     def test_accepts_and_drops_empty_pairs(self):
-        got = tr.parse_request(
+        got = parse_request(
             req(glossary=[{"source": " ", "target": "x"}, {"source": "a", "target": "b"}])
         )
         self.assertEqual(got["glossary"], [("a", "b")])
@@ -144,7 +143,7 @@ class ValidationTest(unittest.TestCase):
 class ServerBindTest(unittest.TestCase):
     def test_server_and_mock_bind_without_reverse_dns(self):
         with patch("socket.getfqdn", side_effect=AssertionError("逆引きを呼んでいます")):
-            server = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+            server = TranslationHTTPServer(("127.0.0.1", 0), Handler)
             mock, _ = mock_plamo.make_server()
             for app in (server, mock):
                 with app:
@@ -160,11 +159,11 @@ class ServerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.mock, cls.stats = mock_plamo.make_server(api_key="k", delay=0.01, slow=2.5)
         threading.Thread(target=cls.mock.serve_forever, daemon=True).start()
-        tr.UPSTREAM_URL = f"http://127.0.0.1:{cls.mock.server_address[1]}/v1/completions"
-        tr.API_KEY = "k"
-        tr.HEARTBEAT_SECONDS = 1
-        tr.STATIC_DIR = ROOT / "server" / "static"
-        cls.app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        config.UPSTREAM_URL = f"http://127.0.0.1:{cls.mock.server_address[1]}/v1/completions"
+        config.API_KEY = "k"
+        config.HEARTBEAT_SECONDS = 1
+        config.STATIC_DIR = ROOT / "server" / "static"
+        cls.app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         cls.app.daemon_threads = True
         threading.Thread(target=cls.app.serve_forever, daemon=True).start()
 
@@ -221,20 +220,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(resp.status, 401)
 
     def test_config_announces_actual_user_concurrency_limit(self):
-        with patch.object(tr, "MAX_ACTIVE_PER_USER", 4):
+        with patch.object(config, "MAX_ACTIVE_PER_USER", 4):
             conn, response = self.call("GET", "/api/config")
             try:
-                config = json.loads(response.read())
+                answer = json.loads(response.read())
             finally:
                 conn.close()
-        self.assertEqual(config["concurrency"], {"max_in_flight": 4, "scope": "user"})
+        self.assertEqual(answer["concurrency"], {"max_in_flight": 4, "scope": "user"})
 
     def test_config_exposes_only_explicit_public_desktop_settings(self):
         for discovery in ("", "https://auth.example.com/.well-known/openid-configuration"):
             with (
                 self.subTest(discovery=discovery),
                 patch.multiple(
-                    tr,
+                    config,
                     PUBLIC_SERVER_URL="https://translate.example.com",
                     DESKTOP_DISCOVERY_URL=discovery,
                     DESKTOP_CLIENT_ID="translator-desktop",
@@ -243,17 +242,17 @@ class ServerTest(unittest.TestCase):
             ):
                 conn, response = self.call("GET", "/api/config")
                 with response:
-                    config = json.loads(response.read())
+                    answer = json.loads(response.read())
                 conn.close()
                 self.assertEqual(
-                    config["desktop_connection"],
+                    answer["desktop_connection"],
                     {
                         "server_url": "https://translate.example.com",
                         "discovery_url": discovery,
                         "client_id": "translator-desktop",
                     },
                 )
-                self.assertNotIn("internal.invalid", json.dumps(config))
+                self.assertNotIn("internal.invalid", json.dumps(answer))
                 conn, response = self.call("GET", "/api/client-config", user=None)
                 with response:
                     self.assertEqual(response.status, 200)
@@ -300,7 +299,7 @@ class ServerTest(unittest.TestCase):
     def test_limits_concurrent_translations_per_user(self):
         conns = [
             self.call("POST", "/api/translate", req(text="[slow] 1"), user="bob")
-            for _ in range(tr.MAX_ACTIVE_PER_USER)
+            for _ in range(config.MAX_ACTIVE_PER_USER)
         ]
         time.sleep(0.3)
         _, resp = self.call("POST", "/api/translate", req(text="x"), user="bob")
@@ -332,10 +331,10 @@ class UpstreamCancellationTest(unittest.TestCase):
 
     def setUp(self):
         self.mock, self.stats = mock_plamo.make_server(api_key="test", delay=0.02, slow=30)
-        self.app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        self.app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         self.app.daemon_threads = True
         self.config = patch.multiple(
-            tr,
+            config,
             UPSTREAM_URL=f"http://127.0.0.1:{self.mock.server_port}/v1/completions",
             API_KEY="test",
             HEARTBEAT_SECONDS=30,
@@ -369,8 +368,8 @@ class UpstreamCancellationTest(unittest.TestCase):
         return pair
 
     def active(self):
-        with tr.active_lock:
-            return tr.active.get("cancel-probe", 0)
+        with active_lock:
+            return active.get("cancel-probe", 0)
 
     def assert_cancels(self, text, read_first=False):
         conn, response = self.call(text)
@@ -400,7 +399,7 @@ class UpstreamCancellationTest(unittest.TestCase):
     def test_slot_is_held_until_upstream_worker_has_finished(self):
         finished_network = threading.Event()
         allow_finish = threading.Event()
-        original = tr.upstream_stream
+        original = upstream_stream
 
         def held_worker(*args):
             try:
@@ -409,7 +408,7 @@ class UpstreamCancellationTest(unittest.TestCase):
                 finished_network.set()
                 allow_finish.wait(5)
 
-        with patch.object(tr, "upstream_stream", held_worker):
+        with patch("ptranslate.upstream.upstream_stream", held_worker):
             conn, response = self.call("[wait-headers] waiting")
             self.wait(lambda: self.stats["requests"] == 1)
             response.close()
@@ -425,7 +424,7 @@ class UpstreamCancellationTest(unittest.TestCase):
             self.wait(lambda: self.active() == 0)
 
     def test_cancel_before_socket_registration_interrupts_it_on_attach(self):
-        cancellation = tr.UpstreamCancellation()
+        cancellation = UpstreamCancellation()
         left, right = socket.socketpair()
         with left, right:
             cancellation.set()
@@ -433,8 +432,8 @@ class UpstreamCancellationTest(unittest.TestCase):
             right.settimeout(1)
             self.assertEqual(right.recv(1), b"")
             cancellation.detach()
-        with patch.object(tr.http.client, "HTTPConnection") as connection:
-            tr.upstream_stream("test", 256, tr.queue.Queue(), cancellation, tr.UPSTREAM_URL)
+        with patch.object(http.client, "HTTPConnection") as connection:
+            upstream_stream("test", 256, queue.Queue(), cancellation, config.UPSTREAM_URL)
             connection.return_value.connect.assert_not_called()
             connection.return_value.request.assert_not_called()
 
@@ -472,7 +471,7 @@ class UserinfoTest(unittest.TestCase):
 
         cls.idp = ThreadingHTTPServer(("127.0.0.1", 0), Userinfo)
         threading.Thread(target=cls.idp.serve_forever, daemon=True).start()
-        cls.app = tr.TranslationHTTPServer(("127.0.0.1", 0), tr.Handler)
+        cls.app = TranslationHTTPServer(("127.0.0.1", 0), Handler)
         cls.app.daemon_threads = True
         threading.Thread(target=cls.app.serve_forever, daemon=True).start()
 
@@ -483,9 +482,12 @@ class UserinfoTest(unittest.TestCase):
 
     def setUp(self):
         url = f"http://127.0.0.1:{self.idp.server_address[1]}/api/oidc/userinfo"
-        patcher = patch.multiple(tr, USERINFO_URL=url, userinfo_cache={})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (
+            patch.object(config, "USERINFO_URL", url),
+            patch("ptranslate.identity.userinfo_cache", {}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.calls.clear()
 
     def config(self, headers):
@@ -535,11 +537,11 @@ class UserinfoTest(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.config({"Authorization": f"Bearer {token}"})[1]["user"], "dave")
         self.assertEqual(len(self.calls), 2)
-        with patch.object(tr, "USERINFO_URL", ""):
+        with patch.object(config, "USERINFO_URL", ""):
             self.assertEqual(self.config({"Authorization": "Bearer opaque"})[0], 401)
 
     def test_unreachable_userinfo_is_a_gateway_error(self):
-        with patch.object(tr, "USERINFO_URL", "http://127.0.0.1:9/userinfo"):
+        with patch.object(config, "USERINFO_URL", "http://127.0.0.1:9/userinfo"):
             self.assertEqual(self.config({"Authorization": "Bearer opaque"})[0], 502)
 
 

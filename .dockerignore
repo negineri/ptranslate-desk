@@ -1,3 +1,4 @@
 *
 !server/translator.py
+!server/ptranslate/*.py
 !server/static/

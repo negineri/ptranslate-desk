@@ -7,7 +7,7 @@
 
 | 部分 | 場所 | 内容 |
 | --- | --- | --- |
-| サーバー | `server/translator.py` | Pythonの標準ライブラリだけで動くAPI |
+| サーバー | `server/translator.py`、`server/ptranslate/` | Pythonの標準ライブラリだけで動くAPI。入口と本体（[モジュールの分担](#サーバーのモジュール)） |
 | Web画面 | `server/static/` | ビルド不要のHTMLと、区切り・SSEなどの翻訳モジュール |
 | デスクトップ | `desktop/` | Tauri 2。Web画面と翻訳モジュールを共有 |
 | Chrome拡張 | `chrome-extension/` | Manifest V3。Web版のログインを使い、翻訳モジュールを共有（[説明](../chrome-extension/README.md)） |
@@ -17,6 +17,27 @@
 | デスクトップのモック起動 | `tools/run_desktop_mock.py` | モック・サーバー・アプリをまとめて起動 |
 | Chrome拡張のモック起動 | `tools/run_extension_mock.py` | モック・サーバー・認証プロキシの代わり（開発用の利用者名を付ける）をまとめて起動 |
 | 仕様 | [SPEC.md](SPEC.md) | API、画面、認証などの規則 |
+
+## サーバーのモジュール
+
+`server/ptranslate/` は次のように分かれています。依存は表の上から下の向きだけで、循環させません。
+
+| モジュール | 内容 |
+| --- | --- |
+| `web` | HTTPの受け付け。経路の表、認証、訳のストリーミング |
+| `server` | サーバー本体。設定の検証と、待ち行列・ワーカーの用意 |
+| `volunteer` | ボランティア枠の待ち行列と、ワーカーへの割り当て |
+| `checks` | ワーカーの品質検査。確認用ジョブ、抜き取り検査、隔離の判断 |
+| `hub` | ワーカーへの仕事の受け渡しと、結果の受け取り |
+| `registry` | ワーカーの登録と貢献量の記録（SQLite） |
+| `upstream` | 翻訳エンジンとの通信 |
+| `pool` | 翻訳エンジンの待ち行列と、利用者ごとの同時実行の数 |
+| `quality` | 訳の比較 |
+| `prompt` | 要求の検証とPFML3のプロンプト、対応言語の一覧 |
+| `identity` | 利用者の識別 |
+| `common`、`config` | 共通の部品と、環境変数から読む設定 |
+
+設定は `config.MAX_CHARS` のように読み、`from .config import MAX_CHARS` とは書きません。試験で差し替えた値が効かなくなるためです。
 
 ## 開発環境
 

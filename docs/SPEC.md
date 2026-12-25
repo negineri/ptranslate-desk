@@ -7,7 +7,7 @@ Web 版の名前は PTranslate。
 Windows・macOS向けのローカル翻訳の導入・デバイス選択・メモリ管理は[ローカルモードの仕様](LOCAL_TRANSLATION.md)に記載する。
 初回はモードを選び、既存設定がある場合は引き継ぐ。以下のサーバー・認証の記述はサーバーモードに適用する。
 
-この仕様の中の「サーバー」は、認証プロキシ (nginx + oauth2-proxy) の後ろで動く `server/translator.py`を指す。
+この仕様の中の「サーバー」は、認証プロキシ (nginx + oauth2-proxy) の後ろで動く `server/translator.py` (本体は `server/ptranslate/`) を指す。
 
 「翻訳エンジン」は PLaMo 3 Translate を動かす llama-server を指す。サーバーモードのクライアントは翻訳エンジンに直接つながず、
 必ずサーバーを通す。本番のサーバーは `https://translate.witenp.com/`、ログインは Authentik

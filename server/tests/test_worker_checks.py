@@ -1,19 +1,31 @@
 """照合・試用・検疫。基準エンジンもワーカーもローカルのモックを使う。"""
 
+import sqlite3
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 import test_workers as workers
-from test_translator import tr, mock_plamo
+import support  # noqa: F401  検索先を整える
+import mock_plamo
+from ptranslate.checks import CanaryChecks, WorkerHealth
+from ptranslate.common import HttpError, log
+from ptranslate.prompt import parse_request
+from ptranslate.quality import (
+    canary_length,
+    canary_verdict,
+    check_translation,
+    matches_target_script,
+    translation_links,
+)
+from ptranslate.registry import WorkerRegistry
 
 
 ADMIN = Path(__file__).resolve().parents[2] / "tools" / "worker_admin.py"
@@ -38,44 +50,42 @@ LONG = (
 
 
 def request(text="This is a synthetic translation test."):
-    return tr.parse_request({"text": text, "target_lang": "en"})
+    return parse_request({"text": text, "target_lang": "en"})
 
 
 class TranslationCheckTest(unittest.TestCase):
     def test_similar_output_is_accepted_and_corruption_rejected(self):
         baseline = "The project dashboard displays all active tasks."
         self.assertEqual(
-            tr.check_translation(
-                request(), "The project dashboard shows all active tasks.", baseline
-            ),
+            check_translation(request(), "The project dashboard shows all active tasks.", baseline),
             (),
         )
         self.assertIn(
             "similarity",
-            tr.check_translation(request(), "Completely corrupted unrelated content.", baseline),
+            check_translation(request(), "Completely corrupted unrelated content.", baseline),
         )
         self.assertIn(
-            "links", tr.check_translation(request(), baseline + " https://evil.example/", baseline)
+            "links", check_translation(request(), baseline + " https://evil.example/", baseline)
         )
         self.assertIn(
-            "links", tr.check_translation(request(), baseline + " ftp://evil.example/", baseline)
+            "links", check_translation(request(), baseline + " ftp://evil.example/", baseline)
         )
         self.assertIn(
-            "links", tr.check_translation(request(), baseline + " new@example.com", baseline)
+            "links", check_translation(request(), baseline + " new@example.com", baseline)
         )
-        self.assertIn("numbers", tr.check_translation(request(), baseline + " 987", baseline))
+        self.assertIn("numbers", check_translation(request(), baseline + " 987", baseline))
         self.assertEqual(
-            tr.check_translation(request(), "The value is １，２３４.", "The value is 1234."), ()
+            check_translation(request(), "The value is １，２３４.", "The value is 1234."), ()
         )
         self.assertIn(
             "language",
-            tr.check_translation(
+            check_translation(
                 request(), "翻訳結果を改ざんした日本語の文章をここに書いてあります。", baseline
             ),
         )
 
     def test_links_can_come_from_source_glossary_or_reference(self):
-        req = tr.parse_request(
+        req = parse_request(
             {
                 "text": "Contact user@example.com",
                 "target_lang": "en",
@@ -84,64 +94,64 @@ class TranslationCheckTest(unittest.TestCase):
         )
         output = "Contact user@example.com at https://example.com/ for information."
         self.assertNotIn(
-            "links", tr.check_translation(req, output, "Contact the service for information.")
+            "links", check_translation(req, output, "Contact the service for information.")
         )
         self.assertEqual(
-            tr.translation_links("https://example.com/。 user@example.com"),
+            translation_links("https://example.com/。 user@example.com"),
             {"https://example.com/", "user@example.com"},
         )
         self.assertTrue(
-            tr.matches_target_script("これは試験のための日本語の文章であり問題ありません。", "ja")
+            matches_target_script("これは試験のための日本語の文章であり問題ありません。", "ja")
         )
-        self.assertTrue(tr.matches_target_script("IBM", "ja"))
+        self.assertTrue(matches_target_script("IBM", "ja"))
 
     def test_numbers_may_come_from_source_when_reference_is_wrong(self):
-        req = tr.parse_request({"text": "16進数64桁の乱数です。", "target_lang": "en"})
+        req = parse_request({"text": "16進数64桁の乱数です。", "target_lang": "en"})
         self.assertEqual(
-            tr.check_translation(req, "A random value of 64 hex digits.", "A random 164 digits."),
+            check_translation(req, "A random value of 64 hex digits.", "A random 164 digits."),
             (),
         )
         self.assertIn(
             "numbers",
-            tr.check_translation(req, "A random value of 65 hex digits.", "A random 164 digits."),
+            check_translation(req, "A random value of 65 hex digits.", "A random 164 digits."),
         )
 
     def test_canary_verdict_keeps_hard_failures_and_scores_the_rest(self):
         baseline = "The project dashboard displays all active tasks."
-        self.assertEqual(tr.canary_verdict(request(), baseline, baseline), (True, 1.0))
+        self.assertEqual(canary_verdict(request(), baseline, baseline), (True, 1.0))
         # 数字だけの違いはその場で落とさず、点を下げて窓に任せる。
-        self.assertEqual(tr.canary_verdict(request(), baseline + " 987", baseline), (True, 0.6))
+        self.assertEqual(canary_verdict(request(), baseline + " 987", baseline), (True, 0.6))
         self.assertEqual(
-            tr.canary_verdict(request(), "Completely corrupted unrelated content.", baseline),
+            canary_verdict(request(), "Completely corrupted unrelated content.", baseline),
             (False, None),
         )
         self.assertEqual(
-            tr.canary_verdict(request(), baseline + " https://evil.example/", baseline),
+            canary_verdict(request(), baseline + " https://evil.example/", baseline),
             (False, None),
         )
         # 抜き取りは長さを選べないので、類似度では落とさず、点も窓に入れない。
         self.assertEqual(
-            tr.canary_verdict(
+            canary_verdict(
                 request(), "Completely corrupted unrelated content.", baseline, audit=True
             ),
             (True, None),
         )
         self.assertEqual(
-            tr.canary_verdict(request(), baseline + " https://evil.example/", baseline, audit=True),
+            canary_verdict(request(), baseline + " https://evil.example/", baseline, audit=True),
             (False, None),
         )
 
     def test_canary_length_counts_dense_scripts_twice(self):
-        self.assertEqual(tr.canary_length("ab  cd"), 5)
-        self.assertEqual(tr.canary_length("日本語のテキスト"), 16)
-        self.assertEqual(tr.canary_length("한국어"), 6)
+        self.assertEqual(canary_length("ab  cd"), 5)
+        self.assertEqual(canary_length("日本語のテキスト"), 16)
+        self.assertEqual(canary_length("한국어"), 6)
 
 
 class WorkerHealthTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.registry = tr.WorkerRegistry(Path(self.directory.name) / "state.sqlite")
-        self.health = tr.WorkerHealth(self.registry, probation_jobs=2)
+        self.registry = WorkerRegistry(Path(self.directory.name) / "state.sqlite")
+        self.health = WorkerHealth(self.registry, probation_jobs=2)
         self.addCleanup(self.directory.cleanup)
         self.addCleanup(self.registry.close)
 
@@ -161,13 +171,13 @@ class WorkerHealthTest(unittest.TestCase):
         for _ in range(2):
             self.health.record(self.registry.info(worker["id"]), True)
         self.assertTrue(self.health.eligible(self.registry.info(worker["id"])))
-        restarted = tr.WorkerHealth(self.registry, probation_jobs=2)
+        restarted = WorkerHealth(self.registry, probation_jobs=2)
         self.assertFalse(restarted.eligible(self.registry.info(worker["id"])))
         self.assertFalse(restarted.workers)
 
     def test_low_average_score_quarantines_even_when_each_job_passes(self):
         data, worker = self.register()
-        health = tr.WorkerHealth(self.registry, probation_jobs=3, min_score=0.93)
+        health = WorkerHealth(self.registry, probation_jobs=3, min_score=0.93)
         for score in (0.95, 0.9):
             health.record(worker, True, score=score)
         self.assertEqual(self.registry.info(worker["id"])["state"], "probation")
@@ -224,16 +234,16 @@ class WorkerHealthTest(unittest.TestCase):
         self.health.record(worker, True)
         self.health.record(worker, True)
         self.assertFalse(self.health.eligible(worker))
-        with self.assertRaises(tr.HttpError):
+        with self.assertRaises(HttpError):
             self.registry.authenticate(data["secret"])
 
     def test_old_schema_is_migrated(self):
         path = Path(self.directory.name) / "legacy.sqlite"
-        with closing(tr.sqlite3.connect(path)) as legacy, legacy:
+        with closing(sqlite3.connect(path)) as legacy, legacy:
             legacy.execute(
                 "CREATE TABLE owners (name TEXT PRIMARY KEY, terms INTEGER, agreed TEXT, revoked INTEGER NOT NULL DEFAULT 0)"
             )
-        migrated = tr.WorkerRegistry(path)
+        migrated = WorkerRegistry(path)
         self.addCleanup(migrated.close)
         data = migrated.register("legacy", 1)
         self.assertFalse(migrated.authenticate(data["secret"])["owner_quarantined"])
@@ -242,20 +252,20 @@ class WorkerHealthTest(unittest.TestCase):
         data, worker = self.register()
         self.registry.quarantine_owner("alice")
         self.registry.close()
-        self.registry = tr.WorkerRegistry(Path(self.directory.name) / "state.sqlite")
+        self.registry = WorkerRegistry(Path(self.directory.name) / "state.sqlite")
         self.addCleanup(self.registry.close)
         self.assertTrue(self.registry.authenticate(data["secret"])["owner_quarantined"])
 
     def test_legacy_ownership_is_not_implicitly_inherited(self):
         path = Path(self.directory.name) / "legacy-owned.sqlite"
-        with closing(tr.sqlite3.connect(path)) as legacy, legacy:
+        with closing(sqlite3.connect(path)) as legacy, legacy:
             legacy.execute(
                 "CREATE TABLE owners (name TEXT PRIMARY KEY, terms INTEGER, agreed TEXT, revoked INTEGER NOT NULL DEFAULT 0)"
             )
             legacy.execute("INSERT INTO owners(name, revoked) VALUES ('alice', 1)")
         with self.assertRaisesRegex(ValueError, "OIDC sub"):
-            tr.WorkerRegistry(path)
-        with closing(tr.sqlite3.connect(path)) as legacy:
+            WorkerRegistry(path)
+        with closing(sqlite3.connect(path)) as legacy:
             self.assertEqual(
                 legacy.execute("SELECT name,revoked FROM owners").fetchall(), [("alice", 1)]
             )
@@ -285,7 +295,7 @@ class CanaryApiTest(unittest.TestCase):
             )
         )
         self.canaries.chmod(0o600)
-        self.checks = tr.CanaryChecks(
+        self.checks = CanaryChecks(
             self.helper.hub,
             [(f"http://127.0.0.1:{self.engine.server_port}/v1/completions", 1)],
             self.canaries,
@@ -343,7 +353,7 @@ class CanaryApiTest(unittest.TestCase):
         self.assertEqual(self.helper.hub.registry.info(data["worker_id"])["state"], "probation")
 
     def test_reference_engine_failure_does_not_log_content_or_change_scores(self):
-        with self.assertLogs(tr.log, "WARNING") as logs:
+        with self.assertLogs(log, "WARNING") as logs:
             reference = self.checks.reference(request("[error] private synthetic probe"))
         self.assertIsNone(reference)
         self.assertEqual(logs.output, ["WARNING:translator:upstream returned 500"])
@@ -367,7 +377,7 @@ class CanaryApiTest(unittest.TestCase):
 
     def test_three_slots_assign_three_workers_at_once(self):
         self.checks.close()
-        self.checks = tr.CanaryChecks(
+        self.checks = CanaryChecks(
             self.helper.hub,
             [(f"http://127.0.0.1:{self.engine.server_port}/v1/completions", 3)],
             self.canaries,
@@ -411,7 +421,7 @@ class CanaryApiTest(unittest.TestCase):
         self.checks.start()
         self.assertEqual(self.answer(mock), first["text"])
         self.helper.wait(lambda: data["worker_id"] in self.checks.health.workers)
-        with self.assertLogs(tr.log, "INFO") as logs:
+        with self.assertLogs(log, "INFO") as logs:
             self.assertEqual(self.checks.report_exhaustion(), 1)
         self.assertEqual(logs.output, ["INFO:translator:canary exhausted_owners=1"])
         replacement = self.canaries.with_suffix(".new")
@@ -427,7 +437,7 @@ class CanaryApiTest(unittest.TestCase):
     def test_invalid_reload_keeps_previous_corpus_without_logging_content(self):
         previous = self.checks.samples
         self.canaries.write_text("private invalid content")
-        with self.assertLogs(tr.log, "WARNING") as logs:
+        with self.assertLogs(log, "WARNING") as logs:
             self.assertFalse(self.checks.reload_if_changed())
             self.assertFalse(self.checks.reload_if_changed())
         self.assertEqual(logs.output, ["WARNING:translator:canary reload failed: ValueError"])
@@ -503,7 +513,7 @@ class CanaryApiTest(unittest.TestCase):
                 self.checks.after_delivery(worker, req, "Corrupted https://evil.example/")
             )
             self.assertFalse(self.checks.after_delivery(worker, req, "Dropped second sample."))
-        with self.assertNoLogs(tr.log, "WARNING"):
+        with self.assertNoLogs(log, "WARNING"):
             self.checks.start()
             self.helper.wait(
                 lambda: self.helper.hub.registry.info(worker["id"])["state"] == "quarantine"
@@ -536,16 +546,16 @@ class CanaryApiTest(unittest.TestCase):
 
     def test_private_corpus_permissions_and_input_are_checked(self):
         self.canaries.chmod(0o644)
-        if tr.os.name != "nt":
+        if os.name != "nt":
             with self.assertRaises(ValueError):
-                tr.CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
+                CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
         self.canaries.chmod(0o600)
         self.canaries.write_text('[{"text":"<|plamo:","target_lang":"en"}]')
         with self.assertRaises(ValueError):
-            tr.CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
+            CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
         self.canaries.write_text('[{"text":"Too short.","target_lang":"en"}]')
         with self.assertRaises(ValueError):
-            tr.CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
+            CanaryChecks(self.helper.hub, [("http://localhost", 1)], self.canaries)
 
     def test_short_canaries_are_skipped(self):
         self.canaries.write_text(
@@ -561,7 +571,7 @@ class CanaryApiTest(unittest.TestCase):
                 ]
             )
         )
-        samples, _ = tr.CanaryChecks.load_samples(self.canaries)
+        samples, _ = CanaryChecks.load_samples(self.canaries)
         self.assertEqual(
             [req["text"] for _, req in samples],
             ["Long enough." + LONG, "確認用に使えるだけの長さがある日本語の文です。" * 3],
